@@ -54,6 +54,7 @@ test('official HTTP client discovers resources and safely creates and edits work
   let permissions = ['*']
   let rows: Row[] = []
   let backup: Row[] = []
+  let queuedBeforeTransaction = 0
   let types = [typeRow]
   let referenced = false
   let relationStatus = 'draft'
@@ -61,6 +62,7 @@ test('official HTTP client discovers resources and safely creates and edits work
   const queries: string[] = []
   const globalQueries: Array<{ sql: string; values: unknown[] }> = []
   const events: Row[] = []
+  const queuedEvents: Row[] = []
   const token = 'plank_test'
   const hash = createHash('sha256').update(token).digest('hex')
   const fetchOriginal = globalThis.fetch
@@ -80,8 +82,14 @@ test('official HTTP client discovers resources and safely creates and edits work
     const compact = sql.replace(/\s+/g, ' ').trim()
     if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(compact) || compact.startsWith('LOCK TABLE')) {
       queries.push(compact)
-      if (compact === 'BEGIN') backup = structuredClone(rows)
-      if (compact === 'ROLLBACK') rows = backup
+      if (compact === 'BEGIN') {
+        backup = structuredClone(rows)
+        queuedBeforeTransaction = queuedEvents.length
+      }
+      if (compact === 'ROLLBACK') {
+        rows = backup
+        queuedEvents.length = queuedBeforeTransaction
+      }
       return result([])
     }
     if (sql.includes('SELECT id, access_type FROM plank_api_tokens')) {
@@ -122,10 +130,12 @@ test('official HTTP client discovers resources and safely creates and edits work
         { key: 'default_locale', value: 'en' },
       ])
     }
-    if (sql.includes('FROM plank_webhooks'))
-      return result([
-        { url: 'https://hooks.test/events', events: ['entry.created', 'entry.updated'] },
-      ])
+    if (sql.startsWith('SELECT plank_queue_entry_webhooks')) {
+      assert.match(queries.at(-1) ?? '', /^(BEGIN|LOCK TABLE)/)
+      const [event, content_type, entry_id] = values
+      queuedEvents.push({ event, content_type, entry_id })
+      return result([])
+    }
     if (sql.startsWith('SELECT 1 FROM')) return result(referenced ? [{ found: 1 }] : [])
     if (sql.includes('WHERE id = ANY')) return result([{ id: 'target', status: relationStatus }])
     if (sql.startsWith('DELETE FROM "_rel_')) return result([])
@@ -296,10 +306,11 @@ test('official HTTP client discovers resources and safely creates and edits work
   types.pop()
   assert.ok(queries.includes('COMMIT'))
   await new Promise<void>((resolve) => setImmediate(resolve))
-  assert.deepEqual(
-    events.map((event) => event.event),
-    ['entry.created', 'preview.sync', 'entry.updated', 'preview.sync'],
-  )
+  assert.deepEqual(events.map((event) => event.event), ['preview.sync', 'preview.sync'])
+  assert.deepEqual(queuedEvents, [
+    { event: 'entry.created', content_type: 'posts', entry_id: created.id },
+    { event: 'entry.updated', content_type: 'posts', entry_id: created.id },
+  ])
   const callUpdate = (data: Row) =>
     client.callTool({ name: 'update_entry', arguments: { slug: 'posts', id: created.id, data } })
   assert.equal(errorCode(await callUpdate({ status: 'published' })), 'INVALID_FIELD')
@@ -375,12 +386,14 @@ test('official HTTP client discovers resources and safely creates and edits work
   relationStatus = 'draft'
   failRelation = true
   const eventCount = events.length
+  const queuedCount = queuedEvents.length
   assert.equal(
     errorCode(await callUpdate({ title: 'Rolled back', related: ['target'] })),
     'INVALID_REFERENCE',
   )
   assert.deepEqual(rows, before)
   assert.equal(events.length, eventCount)
+  assert.equal(queuedEvents.length, queuedCount)
   assert.equal(queries.at(-1), 'ROLLBACK')
   permissions = ['entries:read']
   await assert.rejects(() => callUpdate({ title: 'Denied' }), /Tool update_entry not found/)

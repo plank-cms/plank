@@ -1,7 +1,7 @@
 import type { RequestHandler } from 'express'
 import { pool } from '@plank-cms/db'
 import { findContentTypeBySlug, assertSafeIdentifier, quoteIdentifier } from '@plank-cms/schema'
-import { triggerWebhooks } from './webhooks.js'
+import { mutateEntryAndQueueWebhook } from '../services/entryWebhooks.js'
 import {
   listEntryData,
   EntryError,
@@ -287,7 +287,11 @@ export const patchEntryStatus: SlugIdParam = async (req, res) => {
     values = [req.params.id]
   }
 
-  const { rows } = await pool.query(sql, values)
+  const event =
+    status === 'published' ? 'entry.published' : status === 'draft' ? 'entry.unpublished' : null
+  const { rows } = event
+    ? await mutateEntryAndQueueWebhook(sql, values, event, req.params.slug)
+    : await pool.query(sql, values)
 
   if (!rows[0]) {
     res.status(404).json({ error: 'Entry not found' })
@@ -299,11 +303,6 @@ export const patchEntryStatus: SlugIdParam = async (req, res) => {
     return
   }
   res.json(entry)
-
-  const webhookEvent =
-    status === 'published' ? 'entry.published' : status === 'draft' ? 'entry.unpublished' : null
-  if (webhookEvent)
-    triggerWebhooks(webhookEvent, { content_type: req.params.slug, entry_id: req.params.id })
 }
 
 export const deleteEntry: SlugIdParam = async (req, res) => {
@@ -336,14 +335,16 @@ export const deleteEntry: SlugIdParam = async (req, res) => {
       return
     }
   }
-  const { rowCount } = await pool.query(`DELETE FROM ${quotedTableName} WHERE id = $1`, [
-    req.params.id,
-  ])
+  const { rowCount } = await mutateEntryAndQueueWebhook(
+    `DELETE FROM ${quotedTableName} WHERE id = $1 RETURNING id`,
+    [req.params.id],
+    'entry.deleted',
+    req.params.slug,
+  )
 
   if (!rowCount) {
     res.status(404).json({ error: 'Entry not found' })
     return
   }
   res.status(204).end()
-  triggerWebhooks('entry.deleted', { content_type: req.params.slug, entry_id: req.params.id })
 }

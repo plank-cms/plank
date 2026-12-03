@@ -2,13 +2,7 @@ import type { Request, Response } from 'express'
 import { pool, createId } from '@plank-cms/db'
 import { z, flattenError } from 'zod'
 import { getSettings } from '../lib/settings.js'
-
-export type WebhookEvent =
-  | 'entry.created'
-  | 'entry.updated'
-  | 'entry.deleted'
-  | 'entry.published'
-  | 'entry.unpublished'
+import { entryWebhookEvents } from '../services/entryWebhooks.js'
 
 export type PreviewSyncWebhookPayload = {
   event: 'preview.sync'
@@ -25,7 +19,7 @@ type WebhookRow = { id: string; name: string; url: string; events: string[]; ena
 const CreateWebhookSchema = z.object({
   name: z.string().min(1),
   url: z.string().url(),
-  events: z.array(z.enum(['entry.created', 'entry.updated', 'entry.deleted', 'entry.published', 'entry.unpublished'])).min(1),
+  events: z.array(z.enum(entryWebhookEvents)).min(1),
 })
 
 export async function listWebhooks(_req: Request, res: Response): Promise<void> {
@@ -69,31 +63,6 @@ export async function deleteWebhook(req: Request, res: Response): Promise<void> 
   } catch {
     res.status(500).json({ error: 'Failed to delete webhook' })
   }
-}
-
-export async function triggerWebhooks(
-  event: WebhookEvent,
-  payload: Record<string, unknown>,
-): Promise<void> {
-  const { rows } = await pool.query<WebhookRow>(
-    "SELECT * FROM plank_webhooks WHERE enabled = TRUE AND $1 = ANY(events)",
-    [event],
-  )
-
-  if (rows.length === 0) return
-
-  const body = JSON.stringify({ event, ...payload, triggered_at: new Date().toISOString() })
-
-  await Promise.allSettled(
-    rows.map((webhook) =>
-      fetch(webhook.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body,
-        signal: AbortSignal.timeout(10_000),
-      }),
-    ),
-  )
 }
 
 export async function triggerPreviewSyncWebhook(params: {

@@ -9,7 +9,8 @@ import {
 } from '@plank-cms/schema'
 import type { FieldDefinition } from '@plank-cms/schema'
 import { getProvider } from '../media/index.js'
-import { triggerPreviewSyncWebhook, triggerWebhooks } from '../controllers/webhooks.js'
+import { triggerPreviewSyncWebhook } from '../controllers/webhooks.js'
+import { queueEntryWebhook } from './entryWebhooks.js'
 
 type Locale = string | undefined
 type LocalizedValues = Record<string, Record<string, unknown>> & {
@@ -472,7 +473,37 @@ export async function getEntryData(context: EntryContext) {
   return entry
 }
 
-export async function createEntryData(context: EntryContext) {
+async function withEntryTransaction<T>(
+  context: EntryContext,
+  write: (context: EntryContext) => Promise<T>,
+): Promise<T> {
+  if (context.db) return write(context)
+
+  const client = await pool.connect()
+  const notifications: (() => void)[] = []
+  let entry: T
+  try {
+    await client.query('BEGIN')
+    entry = await write({ ...context, db: client, notify: (notify) => notifications.push(notify) })
+    await client.query('COMMIT')
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+  for (const notify of notifications) {
+    if (context.notify) context.notify(notify)
+    else notify()
+  }
+  return entry
+}
+
+export function createEntryData(context: EntryContext) {
+  return withEntryTransaction(context, createEntry)
+}
+
+async function createEntry(context: EntryContext) {
   const db = context.db ?? pool
   const ct = await findContentTypeBySlug(context.slug, context.db ?? pool)
   if (!ct) {
@@ -546,6 +577,7 @@ export async function createEntryData(context: EntryContext) {
           return syncManyToMany(existing[0].id, ct.tableName, f, ids, db)
         }),
       )
+      await queueEntryWebhook(db, 'entry.updated', context.slug, rows[0].id)
       return { entry: normalizeNavigationFields(rows[0], ct.fields), created: false }
     }
   }
@@ -607,8 +639,8 @@ export async function createEntryData(context: EntryContext) {
       return syncManyToMany(id, ct.tableName, f, ids, db)
     }),
   )
+  await queueEntryWebhook(db, 'entry.created', context.slug, rows[0].id)
   const notify = () => {
-    triggerWebhooks('entry.created', { content_type: context.slug, entry_id: rows[0].id })
     if (ct.previewEnabled !== false)
       triggerPreviewSyncWebhook({ contentType: context.slug, entry: rows[0] })
   }
@@ -644,7 +676,11 @@ export async function getSingleEntryData(context: EntryContext) {
   return normalizeNavigationFields({ ...resolved, ...mmIds }, ct.fields)
 }
 
-export async function updateEntryData(context: EntryContext) {
+export function updateEntryData(context: EntryContext) {
+  return withEntryTransaction(context, updateEntry)
+}
+
+async function updateEntry(context: EntryContext) {
   const db = context.db ?? pool
   const ct = await findContentTypeBySlug(context.slug, context.db ?? pool)
   if (!ct) {
@@ -747,8 +783,8 @@ export async function updateEntryData(context: EntryContext) {
     }),
   )
 
+  await queueEntryWebhook(db, 'entry.updated', context.slug, context.id)
   const notify = () => {
-    triggerWebhooks('entry.updated', { content_type: context.slug, entry_id: context.id })
     if (ct.previewEnabled !== false) {
       triggerPreviewSyncWebhook({
         contentType: context.slug,

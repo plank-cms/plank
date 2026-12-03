@@ -3,8 +3,7 @@ import { resolve } from 'node:path'
 import pg from 'pg'
 
 const SNAPSHOT_EXCLUDED = ["'id'", "'status'", "'published_data'", "'published_at'", "'scheduled_for'", "'_scheduled_reviewer_id'", "'created_at'", "'updated_at'"]
-const snapshotExpr = (table: string) =>
-  `(SELECT ${SNAPSHOT_EXCLUDED.reduce((expr, col) => `${expr} - ${col}`, `to_jsonb(t.*)`)} FROM ${table} t WHERE t.id = $1)`
+const snapshotExpr = SNAPSHOT_EXCLUDED.reduce((expr, col) => `${expr} - ${col}`, 'to_jsonb(entry)')
 
 export async function publishScheduled(): Promise<void> {
   config({ path: resolve(process.cwd(), '.env') })
@@ -27,25 +26,24 @@ export async function publishScheduled(): Promise<void> {
     const published: { slug: string; id: string }[] = []
 
     for (const { slug, table_name } of cts) {
-      const { rows: due } = await pool.query<{ id: string }>(
-        `SELECT id FROM ${table_name} WHERE status = 'scheduled' AND scheduled_for <= NOW()`
-      )
-
-      if (due.length === 0) continue
-
-      for (const { id } of due) {
-        await pool.query(
-          `UPDATE ${table_name} SET
+      const table = pg.escapeIdentifier(table_name)
+      const { rows } = await pool.query<{ id: string }>(
+        `WITH published AS (
+          UPDATE ${table} AS entry SET
             status = 'published',
-            published_data = ${snapshotExpr(table_name)},
-            published_at = COALESCE(published_at, NOW()),
+            published_data = ${snapshotExpr},
+            published_at = COALESCE(entry.published_at, NOW()),
             scheduled_for = NULL,
             updated_at = NOW()
-          WHERE id = $1`,
-          [id]
+          WHERE entry.status = 'scheduled' AND entry.scheduled_for <= NOW()
+          RETURNING entry.id
+        ), queued AS (
+          SELECT plank_queue_entry_webhooks('entry.published', $1, ARRAY(SELECT id FROM published))
         )
-        published.push({ slug, id })
-      }
+        SELECT published.id FROM published CROSS JOIN queued`,
+        [slug],
+      )
+      for (const { id } of rows) published.push({ slug, id })
     }
 
     if (published.length === 0) {

@@ -13,16 +13,18 @@
  *
  * Recommended cron in Dokploy: every 5 minutes
  *   node scripts/publish-scheduled.js
- *   Cron: */5 * * * *
+ *   Cron: every five minutes
  */
 
-import pg from "pg";
+import { createRequire } from "node:module";
+
+const require = createRequire(new URL("../packages/cli/package.json", import.meta.url));
+const pg = require("pg");
 
 const pool = new pg.Pool({ connectionString: process.env.PLANK_DATABASE_URL });
 
 const SNAPSHOT_EXCLUDED = ["'id'", "'status'", "'published_data'", "'published_at'", "'scheduled_for'", "'created_at'", "'updated_at'"];
-const snapshotExpr = (table) =>
-  `(SELECT ${SNAPSHOT_EXCLUDED.reduce((expr, col) => `${expr} - ${col}`, `to_jsonb(t.*)`)} FROM ${table} t WHERE t.id = $1)`;
+const snapshotExpr = SNAPSHOT_EXCLUDED.reduce((expr, col) => `${expr} - ${col}`, "to_jsonb(entry)");
 
 async function main() {
   const now = new Date().toISOString();
@@ -35,25 +37,24 @@ async function main() {
   const published = [];
 
   for (const { slug, table_name } of cts) {
-    const { rows: due } = await pool.query(
-      `SELECT id FROM ${table_name} WHERE status = 'scheduled' AND scheduled_for <= NOW()`
-    );
-
-    if (due.length === 0) continue;
-
-    for (const { id } of due) {
-      await pool.query(
-        `UPDATE ${table_name} SET
+    const table = pg.escapeIdentifier(table_name);
+    const { rows } = await pool.query(
+      `WITH published AS (
+        UPDATE ${table} AS entry SET
           status = 'published',
-          published_data = ${snapshotExpr(table_name)},
+          published_data = ${snapshotExpr},
           published_at = NOW(),
           scheduled_for = NULL,
           updated_at = NOW()
-        WHERE id = $1`,
-        [id]
-      );
-      published.push({ slug, id });
-    }
+        WHERE entry.status = 'scheduled' AND entry.scheduled_for <= NOW()
+        RETURNING entry.id
+      ), queued AS (
+        SELECT plank_queue_entry_webhooks('entry.published', $1, ARRAY(SELECT id FROM published))
+      )
+      SELECT published.id FROM published CROSS JOIN queued`,
+      [slug]
+    );
+    for (const { id } of rows) published.push({ slug, id });
   }
 
   if (published.length === 0) {
