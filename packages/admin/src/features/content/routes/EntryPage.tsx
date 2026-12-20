@@ -29,7 +29,7 @@ import { EntryHeaderActions } from './components/EntryHeaderActions.tsx'
 import { EntryStatusBadge } from './components/EntryStatusBadge.tsx'
 import { LocalizationControls, LocalizationTabs } from './components/LocalizationControls.tsx'
 import { SchedulerPanel } from './components/SchedulerPanel.tsx'
-import { parseDuplicatedFieldName, stableStringify } from './lib/entryPage.ts'
+import { hasUnpublishedChanges, parseDuplicatedFieldName, stableStringify } from './lib/entryPage.ts'
 import type { ContentType, Entry, LocalizedData, UserOption } from './entryTypes.ts'
 import type { FieldDef } from '@/shared/components/content/FieldInput.tsx'
 
@@ -310,32 +310,7 @@ export function EntryForm() {
       setScheduledFor('')
     }
 
-    if (existing.status === 'published' && existing.published_data) {
-      const normalize = (v: unknown, type: string) => {
-        if (type === 'datetime' && v && typeof v === 'string') {
-          // TIMESTAMP columns (no timezone) serialize to JSONB without a TZ indicator;
-          // append 'Z' so new Date() parses as UTC instead of local time.
-          const s = /Z|[+-]\d{2}:\d{2}$/.test(v) ? v : v + 'Z'
-          const d = new Date(s)
-          return isNaN(d.getTime()) ? v : d.toISOString()
-        }
-        return v
-      }
-      const snap: Record<string, unknown> = {}
-      const normalizedInitial: Record<string, unknown> = {}
-      ct.fields.forEach((f) => {
-        // Skip fields absent from published_data (e.g. M:M relations stored in junction tables)
-        if (!(f.name in existing.published_data!)) return
-        snap[f.name] = normalize(
-          existing.published_data![f.name] ?? (f.type === 'boolean' ? false : ''),
-          f.type,
-        )
-        normalizedInitial[f.name] = normalize(initial[f.name], f.type)
-      })
-      setIsPublishedStale(stableStringify(normalizedInitial) !== stableStringify(snap))
-    } else {
-      setIsPublishedStale(false)
-    }
+    setIsPublishedStale(hasUnpublishedChanges(existing, ct.fields))
   }, [existing, ct, isNew, settingsLoaded])
 
   const isDirty = stableStringify(values) !== original.current
@@ -889,7 +864,8 @@ export function EntryForm() {
     (editorialMode && status === 'in_review' && !isContributorRole) ||
     isPublishedStale
   const canSchedule = !!(schedDate && schedTime)
-  const publishLabel = editorialMode && isContributorRole ? 'Review' : 'Publish'
+  const publishLabel =
+    editorialMode && isContributorRole ? 'Review' : status === 'published' ? 'Republish' : 'Publish'
   const supportsPreviewUI = previewAllowedForType
   const canOpenPreview =
     status === 'draft' ||
